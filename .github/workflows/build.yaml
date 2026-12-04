@@ -5,15 +5,17 @@ on:
     inputs:
       tag:
         required: true
-        default: "v2.10.0"
-        description: The https://github.com/openebs/mayastor-extensions git tag to pull & build
+        default: "v2.12.2"
+        description: The Mayastor git tag to build (same tag in mayastor, mayastor-extensions, mayastor-control-plane)
+
+env:
+  TAG: ${{ inputs.tag }}
 
 jobs:
   # We need to be able to iterate over the matrix so we set it up on a fake job
   setup:
     runs-on: ubuntu-latest
     outputs:
-      # TODO: Also add the `mayastor` repo
       matrix: |
         {
           "runner":[
@@ -37,55 +39,55 @@ jobs:
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: openebs/${{ matrix.repo }}
           ref: ${{ inputs.tag }}
           submodules: 'recursive'
           fetch-depth: 0
-      - run: |
-          # BUG: HEAD tag is fetched as lightweight instead of annotated
-          # https://github.com/actions/checkout/issues/290
-          if [ "${{ github.ref_type }}" == "tag" ]; then
-            git fetch -f origin ${{ github.ref }}:${{ github.ref }}
-          fi
+      - name: Fetch the tag as annotated
+        # https://github.com/actions/checkout/issues/290: a checked-out tag can arrive as lightweight
+        run: git fetch -f origin "refs/tags/$TAG:refs/tags/$TAG"
 
-      - uses: cachix/install-nix-action@v31.3.0
+      # same version as the upstream image workflow of this release
+      - uses: cachix/install-nix-action@v31.11.0
       - name: Patch mayastor on arm64 (add --with-crypto flag to spdk)
-        run: sed -Ei 's/(armv8-a\+crypto")/\1 "--with-crypto"/' spdk-rs/build_scripts/build_spdk.sh
         if: ${{ matrix.runner == 'ubuntu-24.04-arm' && matrix.repo == 'mayastor' }}
-      - name: Build and push the release images
-        # run: ./scripts/release.sh --registry "ghcr.io/${{ github.repository_owner }}"
-        run: ./scripts/release.sh --skip-publish --skip-bins
+        run: |
+          f=spdk-rs/build_scripts/build_spdk.sh
+          sed -Ei 's/(armv8-a\+crypto")/\1 "--with-crypto"/' "$f"
+          # fail loudly if upstream changed the line and the patch did nothing
+          grep -n 'armv8-a+crypto" "--with-crypto"' "$f"
+      - name: Build the release images
+        # --tag: images get exactly this tag, not the commit hash when `git describe` misses the tag
+        run: ./scripts/release.sh --tag "$TAG" --skip-publish --skip-bins
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push single-arch images
-        id: push-images
         run: |
-          images=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -v "<none>" | sort -u | tr '\n' ' ')
-          echo "images='$images'" >> "$GITHUB_OUTPUT"
+          [[ "${{ matrix.runner }}" == *-arm ]] && arch="arm64" || arch="amd64"
+          # only the images this build made (the runner may have other images)
+          images=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -E "^openebs/[^:]+:${TAG}\$" | sort -u)
+          [ -n "$images" ] || { echo "::error::no openebs/*:$TAG images were built"; docker images; exit 1; }
           mkdir -p artifacts
           for image in $images; do
-            [[ "${{ matrix.runner }}" == *-arm ]] && arch="arm64" || arch="amd64"
             new_tag="ghcr.io/${{ github.repository_owner }}/$image-$arch"
             echo "Pushing image '$image' to '$new_tag'"
-            docker tag $image $new_tag
-            docker push $new_tag
-
+            docker tag "$image" "$new_tag"
+            docker push "$new_tag"
             # Store the base image name for later merging
-            echo "$image" >> artifacts/images-${{ matrix.repo }}-${arch}.txt
-            echo "✅ Successfully pushed single-arch image for $image"
-            cat artifacts/images-${{ matrix.repo }}-${arch}.txt
+            echo "$image" >> "artifacts/images-${{ matrix.repo }}-${arch}.txt"
           done
+          cat "artifacts/images-${{ matrix.repo }}-${arch}.txt"
 
       - name: Upload image list artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: images-${{ matrix.repo }}-${{ matrix.runner == 'ubuntu-24.04-arm' && 'arm64' || 'amd64' }}
           path: artifacts/images-*.txt
@@ -102,27 +104,30 @@ jobs:
       - build
     steps:
       - name: Download artifacts for this repo
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: images-${{ matrix.repo }}-*
           merge-multiple: true
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Pull, merge & push images
+      - name: Merge & push multi-arch images
         run: |
-          images=$(cat images-${{ matrix.repo }}-*.txt | tr ' ' '\n' | sort -u)
-          for image in $images; do
+          # every image must exist for both architectures
+          if ! diff <(sort -u images-${{ matrix.repo }}-amd64.txt) <(sort -u images-${{ matrix.repo }}-arm64.txt); then
+            echo "::error::amd64 and arm64 builds produced different images"; exit 1
+          fi
+          for image in $(sort -u images-${{ matrix.repo }}-amd64.txt); do
+            target="ghcr.io/${{ github.repository_owner }}/$image"
             echo "Merging image '$image'"
-            docker pull "ghcr.io/${{ github.repository_owner }}/$image-amd64"
-            docker pull "ghcr.io/${{ github.repository_owner }}/$image-arm64"
-            docker manifest create "ghcr.io/${{ github.repository_owner }}/$image" \
-              --amend "ghcr.io/${{ github.repository_owner }}/$image-amd64" \
-              --amend "ghcr.io/${{ github.repository_owner }}/$image-arm64"
-            docker manifest push "ghcr.io/${{ github.repository_owner }}/$image"
-            echo "✅ Successfully created multi-arch manifest for $image"
+            docker buildx imagetools create -t "$target" "$target-amd64" "$target-arm64"
+            docker buildx imagetools inspect "$target" | tee inspect.txt
+            if ! { grep -q "linux/amd64" inspect.txt && grep -q "linux/arm64" inspect.txt; }; then
+              echo "::error::$target is not amd64 + arm64"; exit 1
+            fi
+            echo "✅ $target: linux/amd64 + linux/arm64"
           done
