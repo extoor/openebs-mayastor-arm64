@@ -36,6 +36,8 @@ jobs:
       packages: write
     needs: [setup]
     strategy:
+      # one failed job must not cancel the others (the io-engine build takes long); merge still needs all of them
+      fail-fast: false
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
@@ -80,7 +82,12 @@ jobs:
             new_tag="ghcr.io/${{ github.repository_owner }}/$image-$arch"
             echo "Pushing image '$image' to '$new_tag'"
             docker tag "$image" "$new_tag"
-            docker push "$new_tag"
+            # ghcr sometimes answers "unknown blob" while mounting layers shared between repositories: retry
+            for try in 1 2 3; do
+              docker push "$new_tag" && break
+              [ "$try" = 3 ] && { echo "::error::push of $new_tag failed 3 times"; exit 1; }
+              echo "::warning::push of $new_tag failed (try $try), retrying in 20 s"; sleep 20
+            done
             # Store the base image name for later merging
             echo "$image" >> "artifacts/images-${{ matrix.repo }}-${arch}.txt"
           done
