@@ -1,0 +1,56 @@
+--- a/nvmeadm/src/nvmf_discovery.rs
++++ b/nvmeadm/src/nvmf_discovery.rs
+@@ -33,17 +33,43 @@
+     nqn: String,
+     nqn_prefix: &'static str,
+ }
+-static HOST_INFO: once_cell::sync::Lazy<HostInfo> = once_cell::sync::Lazy::new(|| {
+-    let mut host_id = uuid::Uuid::new_v4().to_string();
+-    if let Ok(mut fd) = std::fs::File::open(MACHINE_UUID_PATH) {
+-        let mut content = String::new();
+-        if fd.read_to_string(&mut content).is_ok() {
+-            content = content.trim().to_string();
+-            if !content.is_empty() {
+-                host_id = content;
+-            }
+-        }
++/// Stable sources of a host identity, tried in order when there is no DMI product UUID:
++/// boards without DMI (e.g. Raspberry Pi CM4, arm64 with a device tree) have a device-tree
++/// serial number, and every systemd host has a machine-id. A random UUID only as the last
++/// resort: a new hostid per process makes the kernel refuse new connections while older ones
++/// with the same hostnqn are alive ("found same hostnqn ... but different hostid", EINVAL).
++const STABLE_ID_PATHS: [&str; 2] = ["/sys/firmware/devicetree/base/serial-number", "/etc/machine-id"];
++
++fn read_trimmed(path: &str) -> Option<String> {
++    let bytes = std::fs::read(path).ok()?;
++    let s = String::from_utf8_lossy(&bytes)
++        .trim_matches(|c: char| c == '\0' || c.is_whitespace())
++        .to_string();
++    (!s.is_empty()).then_some(s)
++}
++
++/// A name-based UUID (version 8, RFC 9562) from FNV-1a 128 of the input: the same on every
++/// build and Rust version, no extra crates.
++fn uuid_from_name(name: &str) -> uuid::Uuid {
++    let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
++    for b in b"mayastor-nvmf-hostid:".iter().chain(name.as_bytes()) {
++        h ^= *b as u128;
++        h = h.wrapping_mul(0x0000000001000000000000000000013b);
+     }
++    let mut bytes = h.to_be_bytes();
++    bytes[6] = (bytes[6] & 0x0f) | 0x80; // version 8
++    bytes[8] = (bytes[8] & 0x3f) | 0x80; // RFC variant
++    uuid::Uuid::from_bytes(bytes)
++}
++
++static HOST_INFO: once_cell::sync::Lazy<HostInfo> = once_cell::sync::Lazy::new(|| {
++    let host_id = read_trimmed(MACHINE_UUID_PATH).unwrap_or_else(|| {
++        STABLE_ID_PATHS
++            .iter()
++            .find_map(|p| read_trimmed(p))
++            .map(|s| uuid_from_name(&s).to_string())
++            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
++    });
+     let nqn_prefix = "nqn.2014-08.org.nvmexpress:uuid";
+     HostInfo {
+         nqn: format!("{nqn_prefix}:{host_id}"),

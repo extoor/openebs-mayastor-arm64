@@ -7,29 +7,37 @@ on:
         required: true
         default: "v2.12.2"
         description: The Mayastor git tag to build (same tag in mayastor, mayastor-extensions, mayastor-control-plane)
+      repos:
+        required: false
+        default: "mayastor mayastor-extensions mayastor-control-plane"
+        description: Repositories to build, space-separated (the hostid patch is in mayastor-control-plane only)
 
 env:
   TAG: ${{ inputs.tag }}
 
 jobs:
-  # We need to be able to iterate over the matrix so we set it up on a fake job
+  # The matrix: both runners × the repositories asked for; also checks the inputs
   setup:
     runs-on: ubuntu-latest
     outputs:
-      matrix: |
-        {
-          "runner":[
-            "ubuntu-24.04",
-            "ubuntu-24.04-arm"
-          ],
-          "repo":[
-            "mayastor",
-            "mayastor-extensions",
-            "mayastor-control-plane"
-          ]
-        }
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
-      - run: echo "Matrix setup complete"  # This step is required
+      - id: matrix
+        env:
+          REPOS: ${{ inputs.repos }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must look like v2.12.2, got '$TAG'"; exit 1; }
+          repos=()
+          for r in $REPOS; do
+            case "$r" in
+              mayastor|mayastor-extensions|mayastor-control-plane) repos+=("$r") ;;
+              *) echo "::error::unknown repository '$r'"; exit 1 ;;
+            esac
+          done
+          [ "${#repos[@]}" -gt 0 ] || { echo "::error::no repositories to build"; exit 1; }
+          matrix=$(jq -cn --args '{runner: ["ubuntu-24.04", "ubuntu-24.04-arm"], repo: $ARGS.positional}' "${repos[@]}")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$matrix"
 
   build:
     permissions:
@@ -40,6 +48,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
+    env:
+      # the tag says what differs from upstream: only mayastor-control-plane is patched
+      SUFFIX: ${{ matrix.repo == 'mayastor-control-plane' && '-hostid' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,6 +71,25 @@ jobs:
           sed -Ei 's/(armv8-a\+crypto")/\1 "--with-crypto"/' "$f"
           # fail loudly if upstream changed the line and the patch did nothing
           grep -n 'armv8-a+crypto" "--with-crypto"' "$f"
+      # nvmeadm (csi-node, agent-ha-node) takes the NVMe hostid from the DMI product UUID and
+      # falls back to a random UUID per process: on boards without DMI (Raspberry Pi CM4) every
+      # csi-node restart gets a new hostid, and the kernel then refuses new connections while
+      # older ones with the same hostnqn are alive (EINVAL, "found same hostnqn but different
+      # hostid"). The patch falls back to the device-tree serial number, then /etc/machine-id.
+      - name: Get this repository's patches
+        if: ${{ matrix.repo == 'mayastor-control-plane' }}
+        uses: actions/checkout@v7
+        with:
+          path: _builder
+          sparse-checkout: patches
+      - name: Patch nvmeadm (stable NVMe hostid without DMI)
+        if: ${{ matrix.repo == 'mayastor-control-plane' }}
+        run: |
+          cp _builder/patches/nvmeadm-stable-hostid.patch "$RUNNER_TEMP/"
+          rm -rf _builder   # not part of the build source
+          # fails if upstream changed the patched code
+          git -C utils/dependencies apply --verbose "$RUNNER_TEMP/nvmeadm-stable-hostid.patch"
+          grep -n 'devicetree/base/serial-number' utils/dependencies/nvmeadm/src/nvmf_discovery.rs
       - name: Build the release images
         # --tag: images get exactly this tag, not the commit hash when `git describe` misses the tag
         run: ./scripts/release.sh --tag "$TAG" --skip-publish --skip-bins
@@ -78,8 +108,22 @@ jobs:
           images=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -E "^openebs/[^:]+:${TAG}\$" | sort -u)
           [ -n "$images" ] || { echo "::error::no openebs/*:$TAG images were built"; docker images; exit 1; }
           mkdir -p artifacts
+          # the patched code must be in the binaries of the images that use nvmeadm
+          if [ "${{ matrix.repo }}" = mayastor-control-plane ]; then
+            checked=0
+            for image in $(echo "$images" | grep -E '/mayastor-(csi-node|agent-ha-node):'); do
+              id=$(docker create "$image" /none)
+              if docker export "$id" | grep -a -c 'mayastor-nvmf-hostid:' >/dev/null; then
+                echo "patched: $image"; checked=$((checked + 1))
+              else
+                echo "::error::$image lacks the nvmeadm hostid patch"; exit 1
+              fi
+              docker rm "$id" >/dev/null
+            done
+            [ "$checked" = 2 ] || { echo "::error::expected csi-node and agent-ha-node, checked $checked"; exit 1; }
+          fi
           for image in $images; do
-            new_tag="ghcr.io/${{ github.repository_owner }}/$image-$arch"
+            new_tag="ghcr.io/${{ github.repository_owner }}/$image$SUFFIX-$arch"
             echo "Pushing image '$image' to '$new_tag'"
             docker tag "$image" "$new_tag"
             # ghcr sometimes answers "unknown blob" while mounting layers shared between repositories: retry
@@ -89,7 +133,7 @@ jobs:
               echo "::warning::push of $new_tag failed (try $try), retrying in 20 s"; sleep 20
             done
             # Store the base image name for later merging
-            echo "$image" >> "artifacts/images-${{ matrix.repo }}-${arch}.txt"
+            echo "$image$SUFFIX" >> "artifacts/images-${{ matrix.repo }}-${arch}.txt"
           done
           cat "artifacts/images-${{ matrix.repo }}-${arch}.txt"
 
