@@ -71,7 +71,7 @@ jobs:
           sed -Ei 's/(armv8-a\+crypto")/\1 "--with-crypto"/' "$f"
           # fail loudly if upstream changed the line and the patch did nothing
           grep -n 'armv8-a+crypto" "--with-crypto"' "$f"
-      # nvmeadm (csi-node, agent-ha-node) takes the NVMe hostid from the DMI product UUID and
+      # nvmeadm (in csi-node, which makes every NVMe connection of a node) takes the NVMe hostid from the DMI product UUID and
       # falls back to a random UUID per process: on boards without DMI (Raspberry Pi CM4) every
       # csi-node restart gets a new hostid, and the kernel then refuses new connections while
       # older ones with the same hostnqn are alive (EINVAL, "found same hostnqn but different
@@ -108,19 +108,16 @@ jobs:
           images=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -E "^openebs/[^:]+:${TAG}\$" | sort -u)
           [ -n "$images" ] || { echo "::error::no openebs/*:$TAG images were built"; docker images; exit 1; }
           mkdir -p artifacts
-          # the patched code must be in the binaries of the images that use nvmeadm
+          # the patched code must be in csi-node: it makes the NVMe connections (agent-ha-node asks
+          # csi-node to connect). The path is a string constant of the patch.
           if [ "${{ matrix.repo }}" = mayastor-control-plane ]; then
-            checked=0
-            for image in $(echo "$images" | grep -E '/mayastor-(csi-node|agent-ha-node):'); do
-              id=$(docker create "$image" /none)
-              if docker export "$id" | grep -a -c 'mayastor-nvmf-hostid:' >/dev/null; then
-                echo "patched: $image"; checked=$((checked + 1))
-              else
-                echo "::error::$image lacks the nvmeadm hostid patch"; exit 1
-              fi
-              docker rm "$id" >/dev/null
-            done
-            [ "$checked" = 2 ] || { echo "::error::expected csi-node and agent-ha-node, checked $checked"; exit 1; }
+            image=$(echo "$images" | grep -E '/mayastor-csi-node:' || true)
+            [ -n "$image" ] || { echo "::error::no csi-node image was built"; exit 1; }
+            id=$(docker create "$image" /none)
+            n=$(docker export "$id" | grep -a -c '/sys/firmware/devicetree/base/serial-number' || true)
+            docker rm "$id" >/dev/null
+            [ "${n:-0}" -gt 0 ] || { echo "::error::$image lacks the nvmeadm hostid patch"; exit 1; }
+            echo "patched: $image"
           fi
           for image in $images; do
             new_tag="ghcr.io/${{ github.repository_owner }}/$image$SUFFIX-$arch"

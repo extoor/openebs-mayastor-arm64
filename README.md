@@ -17,7 +17,7 @@ Fork of [dzervas/openebs-mayastor-arm64](https://github.com/dzervas/openebs-maya
 
 ### Stable NVMe hostid without DMI (`mayastor-control-plane`, tag suffix `-hostid`)
 
-`nvmeadm` (used by `csi-node` and `agent-ha-node`) sends the kernel a hostid taken from
+`nvmeadm` in `csi-node` (it makes every NVMe-oF connection of a node; `agent-ha-node` asks it to) sends the kernel a hostid taken from
 `/sys/class/dmi/id/product_uuid` and, when there is none, a random UUID per process. Boards without DMI (Raspberry Pi
 CM4 and other arm64 boards with a device tree) get a new hostid on every csi-node restart; while an NVMe-oF connection
 made by the previous csi-node is alive, the kernel refuses new ones with the same hostnqn:
@@ -30,7 +30,7 @@ attach failed: IO error: Invalid argument (os error 22)
 [patches/nvmeadm-stable-hostid.patch](patches/nvmeadm-stable-hostid.patch) keeps the DMI UUID first and then falls back
 to a name-based UUID (version 8) of the device-tree serial number (`/sys/firmware/devicetree/base/serial-number`), then
 of `/etc/machine-id`; a random UUID only if none exists. Nodes with DMI keep their hostid. The job fails if the patch
-does not apply or if the `csi-node` and `agent-ha-node` binaries lack it. These images are tagged `<tag>-hostid`
+does not apply or if the `csi-node` image lacks it. These images are tagged `<tag>-hostid`
 (`v2.12.2-hostid`); the other repositories keep the plain tag.
 
 Rolling it out changes the hostid of a node without DMI once more: drain such nodes one at a time (or move the pods

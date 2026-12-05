@@ -18,7 +18,7 @@ Workflow GitHub Actions, который собирает образы OpenEBS Ma
 
 ### Постоянный NVMe hostid без DMI (`mayastor-control-plane`, суффикс тега `-hostid`)
 
-`nvmeadm` (им пользуются `csi-node` и `agent-ha-node`) передаёт ядру hostid из `/sys/class/dmi/id/product_uuid`, а если
+`nvmeadm` в `csi-node` (он делает все NVMe-oF-подключения ноды; `agent-ha-node` просит его об этом) передаёт ядру hostid из `/sys/class/dmi/id/product_uuid`, а если
 его нет — случайный UUID на каждый запуск процесса. Платы без DMI (Raspberry Pi CM4 и другие arm64 с device tree)
 получают новый hostid при каждом перезапуске csi-node; пока живо NVMe-oF-подключение, сделанное прошлым csi-node, ядро
 отказывает новым с тем же hostnqn:
@@ -31,7 +31,7 @@ attach failed: IO error: Invalid argument (os error 22)
 [patches/nvmeadm-stable-hostid.patch](patches/nvmeadm-stable-hostid.patch) оставляет UUID из DMI первым, а без него
 берёт UUID по имени (версия 8) из серийного номера device tree (`/sys/firmware/devicetree/base/serial-number`), потом из
 `/etc/machine-id`; случайный UUID — только если нет ничего. У нод с DMI hostid не меняется. Задание падает, если патч не
-накладывается или его нет в бинарниках `csi-node` и `agent-ha-node`. Эти образы получают тег `<тег>-hostid`
+накладывается или его нет в образе `csi-node`. Эти образы получают тег `<тег>-hostid`
 (`v2.12.2-hostid`); остальные репозитории — обычный тег.
 
 Раскатка ещё раз меняет hostid нод без DMI: после старта нового csi-node освобождайте такие ноды по одной (drain или
