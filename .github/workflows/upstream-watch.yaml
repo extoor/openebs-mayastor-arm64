@@ -22,8 +22,7 @@ env:
     mayastor-agent-ha-cluster:v2.12.2-hostid-r2 mayastor-api-rest:v2.12.2-hostid-r2
     mayastor-csi-controller:v2.12.2-hostid-r2 mayastor-csi-node:v2.12.2-hostid-r2
     mayastor-operator-diskpool:v2.12.2-hostid-r2 mayastor-io-engine:v2.12.2-r2
-    mayastor-metrics-exporter-io-engine:v2.12.2-r2 mayastor-obs-callhome:v2.12.2-r2
-    mayastor-obs-callhome-stats:v2.12.2-r2 mayastor-eventing-aggregator:v2.12.2-r2
+    mayastor-metrics-exporter-io-engine:v2.12.2-r2 mayastor-eventing-aggregator:v2.12.2-r2
 
 jobs:
   upstream:

@@ -57,10 +57,12 @@ jobs:
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     env:
-      # built by upstream's release.sh but not published here: the chart does not use them (mayastor-upgrade-job is
-      # for `kubectl mayastor upgrade`; we upgrade with helm), and the upgrade job carries helm / yq from nixpkgs with
-      # unfixed HIGH / CRITICAL Go vulnerabilities. Space-separated image names
-      UNUSED_IMAGES: mayastor-upgrade-job
+      # built by upstream's release.sh but not published here (space-separated image names):
+      # - mayastor-upgrade-job: for `kubectl mayastor upgrade` (we upgrade with helm); carries helm / yq from nixpkgs
+      #   with unfixed HIGH / CRITICAL Go vulnerabilities;
+      # - mayastor-obs-callhome, mayastor-obs-callhome-stats: usage telemetry, off in our values
+      #   (`global.analytics.enabled: false`), so the chart does not deploy them
+      UNUSED_IMAGES: mayastor-upgrade-job mayastor-obs-callhome mayastor-obs-callhome-stats
       # the tag says what differs from upstream: -hostid (mayastor-control-plane only), then -<revision> of our rebuild
       SUFFIX: >-
         ${{ matrix.repo == 'mayastor-control-plane' && '-hostid' || '' }}${{ inputs.revision != '' && format('-{0}', inputs.revision) || '' }}

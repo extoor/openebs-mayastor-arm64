@@ -47,8 +47,10 @@ through it), then semver-compatible updates of `rustls`, `rustls-webpki`, `opens
 fails if an old version is left. Tags: `<tag>-r2`, `<tag>-hostid-r2`.
 
 Every built image is scanned with trivy before anything is pushed: one HIGH or CRITICAL vulnerability fails the job.
-Images the chart does not use (`UNUSED_IMAGES` in the workflow: `mayastor-upgrade-job`, whose helm / yq from nixpkgs
-have unfixed Go vulnerabilities) are neither scanned nor published.
+Images the chart does not use are neither scanned nor published (`UNUSED_IMAGES` in the workflow):
+`mayastor-upgrade-job`, whose helm / yq from nixpkgs have unfixed Go vulnerabilities, and the call-home telemetry
+(`mayastor-obs-callhome`, `mayastor-obs-callhome-stats`). Turn the telemetry off in the chart values to match:
+`global.analytics.enabled: false`.
 
 ## Build
 

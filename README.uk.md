@@ -48,8 +48,10 @@ attach failed: IO error: Invalid argument (os error 22)
 якщо лишилася стара версія. Теги: `<тег>-r2`, `<тег>-hostid-r2`.
 
 Кожен зібраний образ перевіряється trivy до будь-якого пушу: одна вразливість HIGH або CRITICAL — і завдання падає.
-Образи, які chart не використовує (`UNUSED_IMAGES` у workflow: `mayastor-upgrade-job`, у його helm / yq з nixpkgs
-невиправлені вразливості Go), не перевіряються і не публікуються.
+Образи, які chart не використовує, не перевіряються і не публікуються (`UNUSED_IMAGES` у workflow):
+`mayastor-upgrade-job`, у його helm / yq з nixpkgs невиправлені вразливості Go, і телеметрія call-home
+(`mayastor-obs-callhome`, `mayastor-obs-callhome-stats`). У значеннях chart телеметрію треба вимкнути:
+`global.analytics.enabled: false`.
 
 ## Збірка
 
