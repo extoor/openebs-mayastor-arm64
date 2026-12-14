@@ -48,6 +48,8 @@ attach failed: IO error: Invalid argument (os error 22)
 якщо лишилася стара версія. Теги: `<тег>-r2`, `<тег>-hostid-r2`.
 
 Кожен зібраний образ перевіряється trivy до будь-якого пушу: одна вразливість HIGH або CRITICAL — і завдання падає.
+Образи, які chart не використовує (`UNUSED_IMAGES` у workflow: `mayastor-upgrade-job`, у його helm / yq з nixpkgs
+невиправлені вразливості Go), не перевіряються і не публікуються.
 
 ## Збірка
 
