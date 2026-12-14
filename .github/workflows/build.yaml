@@ -11,6 +11,12 @@ on:
         required: false
         default: "mayastor mayastor-extensions mayastor-control-plane"
         description: Repositories to build, space-separated (the hostid patch is in mayastor-control-plane only)
+      revision:
+        required: false
+        default: "r2"
+        description: >-
+          Our rebuild of the same Mayastor tag, appended to the image tag (v2.12.2-r2, v2.12.2-hostid-r2); empty for
+          the first build of a tag. r2: patched Rust dependencies (patches/security-deps.sh)
 
 env:
   TAG: ${{ inputs.tag }}
@@ -25,8 +31,10 @@ jobs:
       - id: matrix
         env:
           REPOS: ${{ inputs.repos }}
+          REVISION: ${{ inputs.revision }}
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::tag must look like v2.12.2, got '$TAG'"; exit 1; }
+          [[ "$REVISION" =~ ^(r[0-9]+)?$ ]] || { echo "::error::revision must look like r2 or be empty, got '$REVISION'"; exit 1; }
           repos=()
           for r in $REPOS; do
             case "$r" in
@@ -49,8 +57,9 @@ jobs:
       matrix: ${{ fromJson(needs.setup.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     env:
-      # the tag says what differs from upstream: only mayastor-control-plane is patched
-      SUFFIX: ${{ matrix.repo == 'mayastor-control-plane' && '-hostid' || '' }}
+      # the tag says what differs from upstream: -hostid (mayastor-control-plane only), then -<revision> of our rebuild
+      SUFFIX: >-
+        ${{ matrix.repo == 'mayastor-control-plane' && '-hostid' || '' }}${{ inputs.revision != '' && format('-{0}', inputs.revision) || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -77,22 +86,46 @@ jobs:
       # older ones with the same hostnqn are alive (EINVAL, "found same hostnqn but different
       # hostid"). The patch falls back to the device-tree serial number, then /etc/machine-id.
       - name: Get this repository's patches
-        if: ${{ matrix.repo == 'mayastor-control-plane' }}
         uses: actions/checkout@v7
         with:
           path: _builder
           sparse-checkout: patches
+      - name: Move the patches out of the build source
+        run: |
+          cp _builder/patches/* "$RUNNER_TEMP/"
+          rm -rf _builder   # not part of the build source
       - name: Patch nvmeadm (stable NVMe hostid without DMI)
         if: ${{ matrix.repo == 'mayastor-control-plane' }}
         run: |
-          cp _builder/patches/nvmeadm-stable-hostid.patch "$RUNNER_TEMP/"
-          rm -rf _builder   # not part of the build source
           # fails if upstream changed the patched code
           git -C utils/dependencies apply --verbose "$RUNNER_TEMP/nvmeadm-stable-hostid.patch"
           grep -n 'devicetree/base/serial-number' utils/dependencies/nvmeadm/src/nvmf_discovery.rs
+      # newer Rust crates for known HIGH vulnerabilities (rustls-webpki, openssl); fails if one is still old
+      - name: Security updates of the Rust dependencies
+        if: ${{ inputs.revision != '' }}
+        run: bash "$RUNNER_TEMP/security-deps.sh"
       - name: Build the release images
         # --tag: images get exactly this tag, not the commit hash when `git describe` misses the tag
         run: ./scripts/release.sh --tag "$TAG" --skip-publish --skip-bins
+
+      # no image with a known HIGH / CRITICAL vulnerability is pushed: all images of this job are scanned first
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+          cache: true
+      - name: Scan the images (fails on HIGH / CRITICAL)
+        env:
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2
+        run: |
+          images=$(docker images --format "{{.Repository}}:{{.Tag}}" | grep -E "^openebs/[^:]+:${TAG}\$" | sort -u)
+          [ -n "$images" ] || { echo "::error::no openebs/*:$TAG images were built"; exit 1; }
+          rc=0
+          for image in $images; do
+            echo "::group::$image"
+            trivy image --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --no-progress "$image" || rc=1
+            echo "::endgroup::"
+          done
+          [ "$rc" = 0 ] || { echo "::error::HIGH / CRITICAL vulnerabilities, nothing pushed (see the groups above)"; exit 1; }
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4

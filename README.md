@@ -5,7 +5,7 @@
 A GitHub Actions workflow that builds the OpenEBS Mayastor images for `linux/amd64` and `linux/arm64` and publishes
 them as multi-arch images. Upstream publishes amd64 only.
 
-Apart from the two patches below, it does not change the upstream code: it checks out `openebs/mayastor`, `openebs/mayastor-extensions` and
+Apart from the patches below (two code patches, and newer Rust dependencies for known vulnerabilities in our `-rN` rebuilds), it does not change the upstream code: it checks out `openebs/mayastor`, `openebs/mayastor-extensions` and
 `openebs/mayastor-control-plane` at the same git tag and runs their own `./scripts/release.sh` (Nix) natively on an
 amd64 and an arm64 runner, then merges the two builds into one multi-arch tag.
 
@@ -36,6 +36,18 @@ does not apply or if the `csi-node` image lacks it. These images are tagged `<ta
 Rolling it out changes the hostid of a node without DMI once more: drain such nodes one at a time (or move the pods
 with Mayastor volumes away) after the new csi-node starts, so that the old connections close.
 
+### Security updates of Rust dependencies (tag suffix `-r2` and later)
+
+Upstream v2.12.2 ships crates with known HIGH vulnerabilities: `rustls-webpki` below 0.103.13
+([GHSA-82j2-j2ch-gfr8](https://github.com/advisories/GHSA-82j2-j2ch-gfr8), pulled by `async-nats` 0.37, `rustls` 0.23.19 and
+the `rustls-0_21` feature of `actix-web`) and `openssl` below 0.10.79 (`obs-callhome`). With a `revision` input (`r2`),
+[patches/security-deps.sh](patches/security-deps.sh) runs in every repository before the build: `async-nats` 0.50
+(newest that builds with the release toolchain, stable 1.88.0), `actix-web` without `rustls-0_21` (nothing serves TLS
+through it), then semver-compatible updates of `rustls`, `rustls-webpki`, `openssl`, `openssl-sys` in `Cargo.lock`. It
+fails if an old version is left. Tags: `<tag>-r2`, `<tag>-hostid-r2`.
+
+Every built image is scanned with trivy before anything is pushed: one HIGH or CRITICAL vulnerability fails the job.
+
 ## Build
 
 Pick the Mayastor tag that matches the OpenEBS chart: the `mayastor` dependency version in its `Chart.yaml`
@@ -45,13 +57,15 @@ Pick the Mayastor tag that matches the OpenEBS chart: the `mayastor` dependency 
 gh workflow run build.yaml -R extoor/openebs-mayastor-arm64 -f tag=v2.12.2
 # only the patched control plane (agents, csi-node, ...):
 gh workflow run build.yaml -R extoor/openebs-mayastor-arm64 -f tag=v2.12.2 -f repos=mayastor-control-plane
+# revision: default r2 (security updates, tags v2.12.2-r2 / v2.12.2-hostid-r2); empty: plain upstream dependencies
+gh workflow run build.yaml -R extoor/openebs-mayastor-arm64 -f tag=v2.12.2 -f revision=
 gh run watch -R extoor/openebs-mayastor-arm64 <run-id>
 ```
 
 Jobs:
 
 - `setup` — checks the inputs, makes the matrix (`repos`, default all three);
-- `build` — repositories × 2 architectures; pushes `ghcr.io/extoor/openebs/mayastor-<name>:<tag>-<arch>`. Fails if
+- `build` — repositories × 2 architectures; patches, builds, scans every image with trivy (fails on HIGH / CRITICAL), then pushes `ghcr.io/extoor/openebs/mayastor-<name>:<tag>-<arch>`. Fails if
   no `openebs/*:<tag>` image was built;
 - `merge` — creates `ghcr.io/extoor/openebs/mayastor-<name>:<tag>` from both architectures and fails if the two builds
   made different sets of images or a merged tag lacks `linux/amd64` or `linux/arm64`.
@@ -61,6 +75,13 @@ Check a result:
 ```bash
 docker buildx imagetools inspect ghcr.io/extoor/openebs/mayastor-io-engine:v2.12.2   # linux/amd64 + linux/arm64
 ```
+
+## Upstream watch
+
+[upstream-watch.yaml](.github/workflows/upstream-watch.yaml) runs daily and turns red when there is something to do:
+a new `openebs/mayastor` release, upstream arm64 images, `openebs/mayastor#2100` (hostid) closed, or a new HIGH /
+CRITICAL vulnerability in one of our images (both architectures; the list is `OURS` in the workflow, update it with
+every rebuild). The run summary says what to do.
 
 ## Usage
 
@@ -72,7 +93,9 @@ mayastor:
     registry: ghcr.io/extoor
     repo: openebs          # the chart adds mayastor-<name>:<chart's Mayastor tag>
     repoTags:
-      controlPlane: v2.12.2-hostid   # the patched control plane (see above)
+      controlPlane: v2.12.2-hostid-r2   # the patched control plane (see above)
+      dataPlane: v2.12.2-r2             # io-engine
+      extensions: v2.12.2-r2            # metrics exporter, call-home, eventing
   # The chart pins Mayastor to amd64 nodes. A null value removes the key; `{}` would be merged and keep it.
   nodeSelector:
     kubernetes.io/arch: null

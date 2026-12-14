@@ -5,7 +5,7 @@
 Workflow GitHub Actions, який збирає образи OpenEBS Mayastor для `linux/amd64` і `linux/arm64` та публікує їх як
 мультиархітектурні. Upstream публікує лише amd64.
 
-Окрім двох патчів нижче, код upstream не змінюється: workflow бере `openebs/mayastor`, `openebs/mayastor-extensions` і
+Окрім патчів нижче (два патчі коду та, у наших перезбірках `-rN`, новіші Rust-залежності через відомі вразливості), код upstream не змінюється: workflow бере `openebs/mayastor`, `openebs/mayastor-extensions` і
 `openebs/mayastor-control-plane` на одному git-тезі та запускає їхній власний `./scripts/release.sh` (Nix) нативно на
 раннері amd64 і на раннері arm64, потім склеює дві збірки в один мультиархітектурний тег.
 
@@ -37,6 +37,18 @@ attach failed: IO error: Invalid argument (os error 22)
 Розгортання ще раз змінює hostid нод без DMI: після старту нового csi-node звільняйте такі ноди по одній (drain або
 перенесення подів з томами Mayastor), щоб старі підключення закрилися.
 
+### Оновлення Rust-залежностей заради безпеки (суфікс тегу `-r2` і далі)
+
+В upstream v2.12.2 є крейти з відомими вразливостями рівня HIGH: `rustls-webpki` нижче 0.103.13
+([GHSA-82j2-j2ch-gfr8](https://github.com/advisories/GHSA-82j2-j2ch-gfr8), його тягнуть `async-nats` 0.37, `rustls` 0.23.19 і
+функція `rustls-0_21` в `actix-web`) та `openssl` нижче 0.10.79 (`obs-callhome`). З параметром `revision` (`r2`) перед
+збіркою в кожному репозиторії запускається [patches/security-deps.sh](patches/security-deps.sh): `async-nats` 0.50
+(найновіша, що збирається тулчейном релізу, stable 1.88.0), `actix-web` без `rustls-0_21` (TLS через нього ніхто не
+віддає), потім сумісні за semver оновлення `rustls`, `rustls-webpki`, `openssl`, `openssl-sys` у `Cargo.lock`. Падає,
+якщо лишилася стара версія. Теги: `<тег>-r2`, `<тег>-hostid-r2`.
+
+Кожен зібраний образ перевіряється trivy до будь-якого пушу: одна вразливість HIGH або CRITICAL — і завдання падає.
+
 ## Збірка
 
 Тег Mayastor обирається за чартом OpenEBS: версія залежності `mayastor` у його `Chart.yaml`
@@ -46,13 +58,15 @@ attach failed: IO error: Invalid argument (os error 22)
 gh workflow run build.yaml -R extoor/openebs-mayastor-arm64 -f tag=v2.12.2
 # лише пропатчений control plane (агенти, csi-node, …):
 gh workflow run build.yaml -R extoor/openebs-mayastor-arm64 -f tag=v2.12.2 -f repos=mayastor-control-plane
+# revision: за замовчуванням r2 (оновлення безпеки, теги v2.12.2-r2 / v2.12.2-hostid-r2); порожньо — залежності upstream
+gh workflow run build.yaml -R extoor/openebs-mayastor-arm64 -f tag=v2.12.2 -f revision=
 gh run watch -R extoor/openebs-mayastor-arm64 <run-id>
 ```
 
 Завдання:
 
 - `setup` — перевіряє вхідні параметри, будує матрицю (`repos`, за замовчуванням усі три);
-- `build` — репозиторії × 2 архітектури; публікує `ghcr.io/extoor/openebs/mayastor-<ім'я>:<тег>-<arch>`. Падає,
+- `build` — репозиторії × 2 архітектури; патчить, збирає, перевіряє кожен образ trivy (падає на HIGH / CRITICAL), потім публікує `ghcr.io/extoor/openebs/mayastor-<ім'я>:<тег>-<arch>`. Падає,
   якщо не зібрано жодного образу `openebs/*:<тег>`;
 - `merge` — збирає `ghcr.io/extoor/openebs/mayastor-<ім'я>:<тег>` з обох архітектур; падає, якщо дві збірки дали
   різні набори образів або в склеєному тезі немає `linux/amd64` чи `linux/arm64`.
@@ -62,6 +76,13 @@ gh run watch -R extoor/openebs-mayastor-arm64 <run-id>
 ```bash
 docker buildx imagetools inspect ghcr.io/extoor/openebs/mayastor-io-engine:v2.12.2   # linux/amd64 + linux/arm64
 ```
+
+## Стеження за upstream
+
+[upstream-watch.yaml](.github/workflows/upstream-watch.yaml) запускається щодня і червоніє, коли є що робити: новий
+випуск `openebs/mayastor`, образи arm64 в upstream, закрито `openebs/mayastor#2100` (hostid) або нова вразливість
+HIGH / CRITICAL в одному з наших образів (обидві архітектури; список — `OURS` у workflow, оновлювати з кожною
+перезбіркою). Що робити — написано в зведенні запуску.
 
 ## Використання
 
@@ -73,7 +94,9 @@ mayastor:
     registry: ghcr.io/extoor
     repo: openebs          # чарт додасть mayastor-<ім'я>:<тег Mayastor з чарта>
     repoTags:
-      controlPlane: v2.12.2-hostid   # пропатчений control plane (див. вище)
+      controlPlane: v2.12.2-hostid-r2   # пропатчений control plane (див. вище)
+      dataPlane: v2.12.2-r2             # io-engine
+      extensions: v2.12.2-r2            # metrics exporter, call-home, eventing
   # Чарт прив'язує Mayastor до нод amd64. Значення null видаляє ключ; `{}` зіллється з ним і ключ залишиться.
   nodeSelector:
     kubernetes.io/arch: null

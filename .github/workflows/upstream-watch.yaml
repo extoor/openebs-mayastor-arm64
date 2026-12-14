@@ -1,0 +1,86 @@
+# Daily: can our Mayastor images be dropped for upstream's, and did ours get new CVEs? A red run means something
+# to do; the step summary says what.
+#   - a new openebs/mayastor release: rebuild ours (build.yaml) or switch back;
+#   - upstream publishes linux/arm64 images: the only reason for the plain (not -hostid) images is gone;
+#   - openebs/mayastor#2100 closed: check whether the hostid patch can be dropped;
+#   - our images (OURS) are scanned with trivy: a new HIGH / CRITICAL makes the run red.
+name: upstream watch
+
+on:
+  schedule:
+    - cron: '41 6 * * *'   # daily 06:41 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # what the cluster runs (update after every rebuild)
+  BUILT_TAG: v2.12.2
+  OURS: >-
+    mayastor-agent-core:v2.12.2-hostid-r2 mayastor-agent-ha-node:v2.12.2-hostid-r2
+    mayastor-agent-ha-cluster:v2.12.2-hostid-r2 mayastor-api-rest:v2.12.2-hostid-r2
+    mayastor-csi-controller:v2.12.2-hostid-r2 mayastor-csi-node:v2.12.2-hostid-r2
+    mayastor-operator-diskpool:v2.12.2-hostid-r2 mayastor-io-engine:v2.12.2-r2
+    mayastor-metrics-exporter-io-engine:v2.12.2-r2 mayastor-obs-callhome:v2.12.2-r2
+    mayastor-obs-callhome-stats:v2.12.2-r2 mayastor-eventing-aggregator:v2.12.2-r2
+
+jobs:
+  upstream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Releases, arm64 images and the hostid issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          todo=()
+          latest=$(gh release view -R openebs/mayastor --json tagName -q .tagName)
+          echo "### Upstream" >> "$GITHUB_STEP_SUMMARY"
+          echo "- latest release: \`$latest\` (ours: \`$BUILT_TAG\`)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$latest" != "$BUILT_TAG" ] && \
+             [ "$(printf '%s\n%s\n' "$BUILT_TAG" "$latest" | sort -V | tail -n 1)" = "$latest" ]; then
+            todo+=("Mayastor $latest is out: read its notes, run build.yaml with tag=$latest (revision empty, then r2 if security-deps.sh is still needed), set the tags in kube-cluster addons/openebs/values.yml")
+          fi
+          if docker buildx imagetools inspect "docker.io/openebs/mayastor-io-engine:$latest" | grep -q 'linux/arm64'; then
+            echo "- upstream \`$latest\` has linux/arm64 images" >> "$GITHUB_STEP_SUMMARY"
+            todo+=("upstream publishes arm64 images for $latest: the plain images can come from upstream if their scan is clean")
+          else
+            echo "- upstream \`$latest\`: amd64 only" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          issue=$(gh issue view 2100 -R openebs/mayastor --json state -q .state)
+          echo "- hostid issue #2100: $issue" >> "$GITHUB_STEP_SUMMARY"
+          [ "$issue" = OPEN ] || todo+=("openebs/mayastor#2100 is $issue: check whether a release has the fix, then drop patches/nvmeadm-stable-hostid.patch")
+          echo "latest=$latest" >> "$GITHUB_ENV"
+          if [ "${#todo[@]}" -gt 0 ]; then
+            for t in "${todo[@]}"; do
+              echo "- **$t**" >> "$GITHUB_STEP_SUMMARY"
+              echo "::error title=upstream changed::$t"
+            done
+            exit 1
+          fi
+
+  ours:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567 # v0.3.1
+        with:
+          version: v0.77.0
+          cache: true
+      - name: Scan our images, both architectures (fails on HIGH / CRITICAL)
+        env:
+          TRIVY_DB_REPOSITORY: public.ecr.aws/aquasecurity/trivy-db:2
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          rc=0
+          for image in $OURS; do
+            for platform in linux/amd64 linux/arm64; do
+              echo "::group::$image $platform"
+              trivy image --platform "$platform" --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --no-progress \
+                "ghcr.io/$OWNER/openebs/$image" || rc=1
+              echo "::endgroup::"
+            done
+          done
+          [ "$rc" = 0 ] || { echo "::error::HIGH / CRITICAL in our images: rebuild (build.yaml), see the groups above"; exit 1; }
